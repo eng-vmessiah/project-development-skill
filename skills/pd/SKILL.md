@@ -112,6 +112,13 @@ Do not silently cross a gate. A checkpoint records progress; it does not make an
 3. Use an isolated worktree for risky, long-running, or parallel work.
 4. Record the exact repository path, branch, base commit, and forbidden side effects in `.spec/<feature>/CONTEXT.md`.
 
+## Cross-repository environment discovery
+
+For multi-repo workspace work, complete a read-only G1 map before choosing lanes. A repo named by the user is a candidate, not a mandate: authorize
+each floor or dispatch from its actual write set, not from the mission title. `references/cross-repo-environment-discovery.md` has the ordered
+inventory, the evidence matrix and the lane-selection procedure. Mission approval alone does not authorize floors, dispatch, code/config/skill
+edits, installation or delivery effects.
+
 ## Phase 1 — Discovery and specification
 
 1. Explore relevant code, tests, docs, and runtime boundaries.
@@ -176,7 +183,9 @@ grep -cE '^- \[[ x]\] \*\*T-[0-9]{3}' PLAN.md
 
 ### Checkbox is a mirror, state is the truth
 
-`STATE.json`'s task list is the completed set; the plan total comes from `PLAN.md`. Reconcile in classes with a script, never by hand:
+`STATE.json`'s task list is the completed set; the plan total comes from `PLAN.md`. **`pd complete-task` writes state only and leaves the `PLAN.md` checkbox open** — tick the matching `- [x]` in the same step, or the next session reads as pending a task that state calls done. **`STATE.md` and `STATE.json` drift apart, and only one is machine-read:** `pd status` and `pd list` read the JSON, so a feature can report `planning` with zero tasks while its `STATE.md` claims whole waves complete. When they disagree the feature is `unverified` until reconciled against the repository — find the commits the human file claims, correct whichever artifact is stale, and quote which source you read (`STATE.md` / `STATE.json` / `pd list`) beside any status you report.
+
+Reconcile in classes with a script, never by hand:
 
 - completed in state, checkbox open → fixable, mark it;
 - checkbox closed, task absent from state → conflict, stop and investigate;
@@ -195,6 +204,10 @@ For larger efforts, use the fleet and wave references:
 ## Phase 3 — Structure
 
 Create `.spec/<feature>/` and initialize `STATE.md` plus valid `STATE.json` before touching product source. Add task files or `tests/` when the plan requires them.
+
+**`pd init` seeds placeholder artifacts; replace them, do not append.** It writes generic `SPEC.md`/`PLAN.md`/`CONTEXT.md` boilerplate ("Requirement 1", "Task 1: Setup") plus empty `backend/`, `frontend/`, `tests/`. Read each generated file before rewriting it, swap the placeholders for the real plan instead of growing a second list under the generic one, and delete the empty directories that do not apply.
+
+**Do not wrap `pd init` in a scaffolding script.** Measured: `pd init` alone already reaches the expected 11/13, so a wrapper only replaces generic text with different generic text — and when it also opens the tracker card it silently takes G1 away from the orchestrator who must own opening the frente.
 
 Validate the planning artifacts themselves. Do not use `--force` to hide missing requirements, stale state, malformed JSON, or a missing test structure. The PD CLI is optional support tooling; `.spec` is mandatory even when the CLI is unavailable.
 
@@ -386,7 +399,10 @@ Use `references/skill-source-reconciliation.md` and `references/multi-platform-s
 - `PLAN.md` task marks drifting from `STATE.json`, leaving two truths in the same control plane;
 - running `pd advance` on the owner's behalf (phase change is an owner decision);
 - inventing an orchestration level the method already names;
-- treating a gate as crossed because a checkpoint file exists.
+- treating a gate as crossed because a checkpoint file exists;
+- trusting `pd status` when `STATE.json` and `STATE.md` disagree (the CLI reads only the JSON);
+- creating an empty `VERIFICATION.md` to turn `pd validate --deep` green: the `VERIFICATION.md` and test-file reds belong to G5/G6, so 11/13 is the healthy ceiling right after a good spec and plan;
+- writing requirements as `### Requirement: X SHALL Y`: the validator counts `- [ ]` lines and discards any line containing the word Requirement — use `- [ ] <verifiable criterion>` and put the scenarios under `#### Scenario:`.
 
 ## Final checklist
 

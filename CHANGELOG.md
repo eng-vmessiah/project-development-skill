@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.4.3 — 2026-12-06
+
+- `pd complete-task` writes state only: tick the PLAN checkbox in the same step.
+- `STATE.md` vs `STATE.json` drift: the CLI reads only the JSON, so quote the source you read beside any status.
+- `pd init` seeds placeholders (replace, do not append); do not wrap it in a scaffolding script — a wrapper steals G1 from the orchestrator.
+- `pd validate --deep`: VERIFICATION and test-file reds are legitimate at G1 (11/13 is the ceiling); requirements must be `- [ ]` lines, since the validator discards lines containing "Requirement".
+- New section: cross-repository environment discovery (G1 map before lanes) + `references/cross-repo-environment-discovery.md`.
+
 ## 1.4.2 — 2026-12-06
 
 - SPEC gains two conditional mandatory sections: `## Invariants` (business rules → property test + generator) and `## Differential` (rewrite/port → old × new on a corpus).
