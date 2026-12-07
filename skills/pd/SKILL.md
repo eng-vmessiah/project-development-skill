@@ -1,7 +1,7 @@
 ---
 name: pd
 description: "Bomb-proof development pipeline: brainstorm → spec → plan → code → test → review. Master orchestrator for software projects."
-version: 1.2.0
+version: 1.3.0
 license: MIT
 metadata:
   hermes:
