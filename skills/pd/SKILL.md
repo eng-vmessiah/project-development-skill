@@ -125,7 +125,10 @@ Do not silently cross a gate. A checkpoint records progress; it does not make an
    - recommended approach;
    - success criteria;
    - explicit external-effect policy.
-5. Do not begin implementation until the specification is approved or the user explicitly authorizes proceeding with a clearly marked draft.
+5. Two sections are mandatory **when the change earns them** — a SPEC that needs them and omits them is not approved:
+   - `## Invariants` — when the change encodes a business rule (money, authorization, state machine, ordering, dedupe): state the rule in plain language and the property test that must hold for every input, plus the generator or case list that feeds it. "The same charge is never created twice" is an invariant; "handle duplicates" is not.
+   - `## Differential` — when the change rewrites, moves or reimplements existing code: name the old path and the new path, the corpus that exercises both, and the rule that any difference is a bug until explained. Applies to refactors, migrations and ports.
+6. Do not begin implementation until the specification is approved or the user explicitly authorizes proceeding with a clearly marked draft.
 
 ## Phase 2 — Planning
 
@@ -280,6 +283,9 @@ Before delivery:
 - rerun the full verification on the exact commit;
 - state separately what is committed, pushed, merged, and deployed;
 - preserve a rollback path.
+
+### `pd verify` cannot check properties
+`pd verify` counts checkboxes and runs commands; it cannot prove an invariant. When the SPEC has a `## Invariants` section, every invariant names the test file that holds it, and review fails if that file is absent or unlinked.
 
 ### `pd verify` reads SPEC.md literally
 
