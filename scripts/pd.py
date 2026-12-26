@@ -414,6 +414,229 @@ def _merge_state(base: Any, mine: Any, theirs: Any) -> Any:
     return theirs
 
 
+MAX_TEST_FILES = 64
+TEST_FILES_PRESENCE_NOTE = "presence only; execution not verified"
+
+
+def _lstat_path(path: Path) -> os.stat_result:
+    """lstat wrapper kept separate so filesystem-error behavior can be tested."""
+    return os.lstat(path)
+
+
+def _display_test_entry(value: Any) -> str:
+    text = repr(value)
+    return text if len(text) <= 120 else text[:117] + "..."
+
+
+def _declared_test_path_problem(entry: Any) -> str | None:
+    """Return why one declared STATE.json.test_files entry is unsafe, or None."""
+    if not isinstance(entry, str):
+        return f"entry must be a string (got {type(entry).__name__})"
+    if not entry:
+        return "empty path"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in entry):
+        return "control character in path"
+    if "\\" in entry:
+        return "backslash is not allowed (use '/')"
+    if entry.startswith("/") or re.match(r"^[A-Za-z]:", entry):
+        return "absolute or drive path is not allowed"
+    parts = entry.split("/")
+    if any(part == "" for part in parts):
+        return "empty path component"
+    if any(part in {".", ".."} for part in parts):
+        return "path traversal ('.' / '..') is not allowed"
+    if any(ch in part for part in parts for ch in "*?[]"):
+        return "glob pattern is not allowed"
+    if not entry.endswith(".py"):
+        return "not a .py file"
+    return None
+
+
+def _verified_project_root(feature_dir: Path) -> tuple[Path | None, str]:
+    project_root = feature_dir.parent.parent
+    try:
+        metadata = _lstat_path(project_root)
+    except OSError as exc:
+        return None, f"project root unavailable ({type(exc).__name__})"
+    if stat.S_ISLNK(metadata.st_mode):
+        return None, "project root is a symlink"
+    if not stat.S_ISDIR(metadata.st_mode):
+        return None, "project root is not a directory"
+    return project_root, ""
+
+
+def _resolve_declared_test_files(entries: Any, feature_dir: Path) -> tuple[bool, str]:
+    if not isinstance(entries, list):
+        return False, (
+            "STATE.json.test_files must be a non-empty list of repository-relative paths "
+            f"(got {type(entries).__name__}); {TEST_FILES_PRESENCE_NOTE}"
+        )
+    if not entries:
+        return False, (
+            "STATE.json.test_files is present but empty; refusing legacy fallback; "
+            f"{TEST_FILES_PRESENCE_NOTE}"
+        )
+    if len(entries) > MAX_TEST_FILES:
+        return False, (
+            f"STATE.json.test_files has {len(entries)} entries (limit {MAX_TEST_FILES}); "
+            f"{TEST_FILES_PRESENCE_NOTE}"
+        )
+    seen: set[str] = set()
+    for index, entry in enumerate(entries):
+        problem = _declared_test_path_problem(entry)
+        if problem:
+            return False, (
+                f"STATE.json.test_files[{index}] rejected: {problem}: "
+                f"{_display_test_entry(entry)}; {TEST_FILES_PRESENCE_NOTE}"
+            )
+        if entry in seen:
+            return False, (
+                f"STATE.json.test_files[{index}] rejected: duplicate entry: "
+                f"{_display_test_entry(entry)}; {TEST_FILES_PRESENCE_NOTE}"
+            )
+        seen.add(entry)
+    project_root, root_error = _verified_project_root(feature_dir)
+    if project_root is None:
+        return False, f"STATE.json.test_files rejected: {root_error}; {TEST_FILES_PRESENCE_NOTE}"
+    for index, entry in enumerate(entries):
+        parts = entry.split("/")
+        current = project_root
+        for depth, part in enumerate(parts):
+            current = current / part
+            try:
+                metadata = _lstat_path(current)
+            except FileNotFoundError:
+                return False, (
+                    f"STATE.json.test_files[{index}] rejected: path does not exist: "
+                    f"{entry}; {TEST_FILES_PRESENCE_NOTE}"
+                )
+            except OSError as exc:
+                return False, (
+                    f"STATE.json.test_files[{index}] rejected: filesystem error "
+                    f"({type(exc).__name__}): {entry}; {TEST_FILES_PRESENCE_NOTE}"
+                )
+            last = depth == len(parts) - 1
+            if stat.S_ISLNK(metadata.st_mode):
+                kind = "file" if last else "parent component"
+                return False, (
+                    f"STATE.json.test_files[{index}] rejected: symlink {kind} is not allowed: "
+                    f"{entry}; {TEST_FILES_PRESENCE_NOTE}"
+                )
+            if not last and not stat.S_ISDIR(metadata.st_mode):
+                return False, (
+                    f"STATE.json.test_files[{index}] rejected: parent component is not a directory: "
+                    f"{entry}; {TEST_FILES_PRESENCE_NOTE}"
+                )
+            if last:
+                if not stat.S_ISREG(metadata.st_mode):
+                    return False, (
+                        f"STATE.json.test_files[{index}] rejected: not a regular file: "
+                        f"{entry}; {TEST_FILES_PRESENCE_NOTE}"
+                    )
+                if metadata.st_size <= 0:
+                    return False, (
+                        f"STATE.json.test_files[{index}] rejected: file is empty: "
+                        f"{entry}; {TEST_FILES_PRESENCE_NOTE}"
+                    )
+    return True, (
+        f"{len(entries)} declared test file(s) present (STATE.json.test_files); "
+        f"{TEST_FILES_PRESENCE_NOTE}"
+    )
+
+
+def _root_tests_hint(project_root: Path) -> str:
+    """Read-only bounded diagnostic: root tests/ exists but is not declared."""
+    root_tests = project_root / "tests"
+    try:
+        metadata = _lstat_path(root_tests)
+    except OSError:
+        return ""
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+        return ""
+    pending = [root_tests]
+    visited = 0
+    try:
+        while pending and visited < 256:
+            current = pending.pop()
+            with os.scandir(current) as entries:
+                for item in entries:
+                    visited += 1
+                    if visited > 256:
+                        break
+                    if item.is_symlink():
+                        continue
+                    if item.is_dir(follow_symlinks=False):
+                        pending.append(Path(item.path))
+                    elif item.name.endswith(".py") and item.is_file(follow_symlinks=False):
+                        return " — root tests/ found but not declared in STATE.json.test_files"
+    except OSError:
+        return ""
+    return ""
+
+
+def _resolve_legacy_test_files(feature_dir: Path) -> tuple[bool, str]:
+    project_root = feature_dir.parent.parent
+    try:
+        relative_parts = list(feature_dir.relative_to(project_root).parts)
+    except ValueError:
+        relative_parts = [feature_dir.name]
+    current = project_root
+    try:
+        root_metadata = _lstat_path(current)
+    except OSError as exc:
+        return False, f"project root unavailable ({type(exc).__name__}); {TEST_FILES_PRESENCE_NOTE}"
+    if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+        return False, f"project root rejected (symlink or not a directory); {TEST_FILES_PRESENCE_NOTE}"
+    for part in [*relative_parts, "tests"]:
+        current = current / part
+        try:
+            metadata = _lstat_path(current)
+        except FileNotFoundError:
+            detail = "tests/ directory missing" if part == "tests" else f"feature path component missing: {part}"
+            return False, f"{detail}{_root_tests_hint(project_root)}; {TEST_FILES_PRESENCE_NOTE}"
+        except OSError as exc:
+            return False, (
+                f"filesystem error on {part} ({type(exc).__name__}); {TEST_FILES_PRESENCE_NOTE}"
+            )
+        if stat.S_ISLNK(metadata.st_mode):
+            return False, f"symlink component rejected: {part}; {TEST_FILES_PRESENCE_NOTE}"
+        if not stat.S_ISDIR(metadata.st_mode):
+            detail = "tests/ is not a directory" if part == "tests" else f"feature path component is not a directory: {part}"
+            return False, f"{detail}; {TEST_FILES_PRESENCE_NOTE}"
+    try:
+        entries = sorted(current.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        return False, f"filesystem error listing tests/ ({type(exc).__name__}); {TEST_FILES_PRESENCE_NOTE}"
+    valid = 0
+    for entry in entries:
+        if entry.suffix != ".py":
+            continue
+        try:
+            metadata = _lstat_path(entry)
+        except OSError as exc:
+            return False, (
+                f"filesystem error on test entry {entry.name} ({type(exc).__name__}); "
+                f"{TEST_FILES_PRESENCE_NOTE}"
+            )
+        if stat.S_ISLNK(metadata.st_mode):
+            return False, f"symlink test entry rejected: {entry.name}; {TEST_FILES_PRESENCE_NOTE}"
+        if stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0:
+            valid += 1
+    if valid:
+        return True, f"{valid} non-empty test file(s); {TEST_FILES_PRESENCE_NOTE}"
+    return False, (
+        f"no regular non-empty .py test file in tests/{_root_tests_hint(project_root)}; "
+        f"{TEST_FILES_PRESENCE_NOTE}"
+    )
+
+
+def _resolve_test_files(state: Mapping[str, Any], feature_dir: Path) -> tuple[bool, str]:
+    """Resolve test-file presence from STATE.json.test_files or the legacy feature-local tests/."""
+    if "test_files" in state:
+        return _resolve_declared_test_files(state["test_files"], feature_dir)
+    return _resolve_legacy_test_files(feature_dir)
+
+
 class PDState:
     """Manages project state with a dual JSON/Markdown backend."""
 
@@ -2303,15 +2526,9 @@ class PD:
             else:
                 _add("VERIFICATION.md", False, "File missing")
 
-            # Test files exist and are non-empty
-            test_dir = feature_dir / "tests"
-            if test_dir.exists():
-                py_files = [f for f in test_dir.iterdir()
-                            if f.suffix == ".py" and f.stat().st_size > 0]
-                _add("Test files", len(py_files) > 0,
-                     f"{len(py_files)} non-empty test file(s)")
-            else:
-                _add("Test files", False, "tests/ directory missing")
+            # Test files exist (presence only; declared STATE.json.test_files or legacy tests/)
+            test_passed, test_detail = _resolve_test_files(state.state, feature_dir)
+            _add("Test files", test_passed, test_detail)
 
             # STATE.md exists and names a phase (it used to be an unconditional pass)
             state_md = feature_dir / "STATE.md"
@@ -2438,8 +2655,11 @@ class PD:
         rules = state.config.get_validation_rules()
         checks: list[dict[str, Any]] = []
 
-        def _add(name: str, passed: bool) -> None:
-            checks.append({"name": name, "passed": passed})
+        def _add(name: str, passed: bool, detail: str = "") -> None:
+            entry: dict[str, Any] = {"name": name, "passed": passed}
+            if detail:
+                entry["detail"] = detail
+            checks.append(entry)
 
         if rules.get("require_all_requirements", True):
             if (feature_dir / "SPEC.md").exists():
@@ -2449,9 +2669,8 @@ class PD:
                 _add("All requirements addressed", False)
 
         if rules.get("require_tests", True):
-            test_dir = feature_dir / "tests"
-            _add("Test files exist",
-                 test_dir.exists() and any(test_dir.glob("*.py")))
+            test_passed, test_detail = _resolve_test_files(state.state, feature_dir)
+            _add("Test files exist", test_passed, test_detail)
 
         if rules.get("require_verification", True):
             _add("VERIFICATION.md created", (feature_dir / "VERIFICATION.md").exists())
@@ -2469,7 +2688,8 @@ class PD:
         print(_cyan("🔍 Verifying before completion...\n"))
         for c in checks:
             icon = _green("✅") if c["passed"] else _red("❌")
-            print(f"  {icon} {c['name']}")
+            detail = f" — {c['detail']}" if c.get("detail") else ""
+            print(f"  {icon} {c['name']}{detail}")
 
         if not failed:
             print(f"\n{_green('✅ All checks passed! Ready to merge.')}")

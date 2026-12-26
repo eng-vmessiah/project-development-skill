@@ -14,6 +14,8 @@ argument-hint: "What feature or project needs the full pipeline?"
 
 PD is a gated workflow for turning an idea into a verified, reviewable change. It is intentionally strict about discovery, planning, evidence, and recovery from failure.
 
+Reference navigation: start at [`references/INDEX.md`](references/INDEX.md) — one-line map of every PD reference.
+
 ## Prime directive
 
 ```text
