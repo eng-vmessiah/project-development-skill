@@ -1,4 +1,4 @@
-"""Deterministic navigation guard for the PD reference index.
+r"""Deterministic navigation guard for the PD reference index.
 
 The main PD skill keeps progressive disclosure: ``SKILL.md`` points to
 ``references/INDEX.md`` with a visible Markdown link and the index lists every
@@ -6,6 +6,22 @@ reference file exactly once as a visible list-item link.  Lines inside HTML
 comments or fenced code blocks, inline code spans and incidental prose are not
 navigation and must be ignored.  This test module is pure stdlib + pytest: no
 git, no network, no timestamps.
+
+Narrow visible-link contract (deliberately not a CommonMark parser):
+
+* A candidate inline link is ``[label](destination)`` outside inline code
+  spans and outside HTML comments and fenced code blocks.
+* An unescaped ``!`` immediately before ``[`` makes it an image, not a link;
+  an escaped bang (``\!``) leaves the following link visible.
+* Backslash parity before ``[`` decides escaping: odd escapes the bracket and
+  even leaves the link active.
+* Leading indentation of four or more columns (a tab advances to the next
+  four-column stop) marks an indented code line and hides links on it.  State
+  transitions for an already open fence or comment run before this skip, so an
+  indented comment closer still closes the comment, while indented lines inside
+  an open fence or comment never open new state.
+* Nested brackets, reference-style links, HTML tags and other CommonMark
+  constructs are out of scope.
 """
 from __future__ import annotations
 
@@ -29,11 +45,38 @@ DEFAULT_POINTER = (
 VISIBLE_INDEX = "- [Alpha](alpha.md)\n- [Beta](beta.md)\n"
 
 
+def _escaped(text: str, index: int) -> bool:
+    """Return True when the character at ``index`` has odd backslash parity."""
+    backslashes = 0
+    probe = index - 1
+    while probe >= 0 and text[probe] == "\\":
+        backslashes += 1
+        probe -= 1
+    return backslashes % 2 == 1
+
+
+def _indentation_columns(line: str) -> int:
+    """Return leading indentation width, expanding tabs to four-column stops."""
+    columns = 0
+    for char in line:
+        if char == " ":
+            columns += 1
+        elif char == "\t":
+            columns += 4 - (columns % 4)
+        else:
+            break
+    return columns
+
+
 def _visible_lines(text: str) -> list[str]:
     """Return lines outside fenced code blocks and HTML comments.
 
     The original line count is preserved so line-number assertions stay
     meaningful.  This is a bounded scanner, not a general Markdown parser.
+    State transitions for an already open fence or comment run before the
+    conservative indentation skip: an indented comment closer still closes the
+    comment, while indented lines inside an open fence or comment never open
+    new state.
     """
     lines: list[str] = []
     fence_char = ""
@@ -57,6 +100,12 @@ def _visible_lines(text: str) -> list[str]:
                 continue
             line = line[comment_end + 3:]
             in_comment = False
+            if _indentation_columns(raw) >= 4:
+                lines.append("")
+                continue
+        if _indentation_columns(line) >= 4:
+            lines.append("")
+            continue
         fence = FENCE_OPEN_RE.match(line)
         if fence:
             fence_char = fence.group(1)[0]
@@ -82,7 +131,13 @@ def _visible_lines(text: str) -> list[str]:
 
 
 def _links_on_line(line: str) -> list[tuple[str, str]]:
-    """Return ``(label, raw destination)`` pairs, skipping inline code spans."""
+    """Return ``(label, raw destination)`` pairs, skipping code and images.
+
+    Narrow inline contract: backtick code spans are skipped; an opening ``[``
+    escaped by an odd number of backslashes is ignored; an unescaped ``!``
+    directly before ``[`` marks an image and is ignored (an escaped bang
+    leaves a normal link).
+    """
     links: list[tuple[str, str]] = []
     index = 0
     length = len(line)
@@ -97,6 +152,25 @@ def _links_on_line(line: str) -> list[tuple[str, str]]:
             index = run_end if close == -1 else close + len(ticks)
             continue
         if char == "[":
+            is_image = (
+                index > 0
+                and line[index - 1] == "!"
+                and not _escaped(line, index - 1)
+            )
+            if _escaped(line, index) or is_image:
+                if is_image:
+                    label_end = line.find("]", index + 1)
+                    if (
+                        label_end != -1
+                        and label_end + 1 < length
+                        and line[label_end + 1] == "("
+                    ):
+                        destination_end = line.find(")", label_end + 2)
+                        if destination_end != -1:
+                            index = destination_end + 1
+                            continue
+                index += 1
+                continue
             label_end = line.find("]", index + 1)
             if (
                 label_end != -1
@@ -475,3 +549,192 @@ def test_helper_reports_missing_index(tmp_path: Path) -> None:
     assert check_navigation(skill_dir) == [
         "references/INDEX.md: missing canonical index"
     ]
+
+
+def test_helper_rejects_pointer_used_as_image(tmp_path: Path) -> None:
+    """An unescaped bang before ``[`` makes an image, not a pointer."""
+    cases = (
+        "Start at ![references/INDEX.md](references/INDEX.md).\n",
+        "Start at ![map](references/INDEX.md).\n",
+    )
+    for number, skill_text in enumerate(cases):
+        skill_dir = _make_skill(
+            tmp_path / str(number), skill_text=skill_text, index_text=VISIBLE_INDEX
+        )
+        assert check_navigation(skill_dir) == [
+            "SKILL.md: missing pointer to references/INDEX.md"
+        ]
+
+
+def test_helper_rejects_pointer_with_escaped_opening_bracket(
+    tmp_path: Path,
+) -> None:
+    """Odd backslash parity escapes ``[``; it must not count as a link."""
+    cases = (
+        "Start at \\[references/INDEX.md](references/INDEX.md).\n",
+        "Start at \\\\\\[references/INDEX.md](references/INDEX.md).\n",
+    )
+    for number, skill_text in enumerate(cases):
+        skill_dir = _make_skill(
+            tmp_path / str(number), skill_text=skill_text, index_text=VISIBLE_INDEX
+        )
+        assert check_navigation(skill_dir) == [
+            "SKILL.md: missing pointer to references/INDEX.md"
+        ]
+
+
+def test_helper_rejects_four_space_and_tab_indented_pointer(
+    tmp_path: Path,
+) -> None:
+    """Four spaces or a leading tab form an indented code line."""
+    cases = (
+        "    [references/INDEX.md](references/INDEX.md)\n",
+        "\t[references/INDEX.md](references/INDEX.md)\n",
+    )
+    for number, skill_text in enumerate(cases):
+        skill_dir = _make_skill(
+            tmp_path / str(number), skill_text=skill_text, index_text=VISIBLE_INDEX
+        )
+        assert check_navigation(skill_dir) == [
+            "SKILL.md: missing pointer to references/INDEX.md"
+        ]
+
+
+def test_helper_rejects_mixed_indentation_pointer(tmp_path: Path) -> None:
+    """Mixed leading whitespace reaching column four is conservatively code."""
+    cases = (
+        " \t[references/INDEX.md](references/INDEX.md)\n",
+        "  \t[references/INDEX.md](references/INDEX.md)\n",
+        "   \t[references/INDEX.md](references/INDEX.md)\n",
+        "\t [references/INDEX.md](references/INDEX.md)\n",
+    )
+    for number, skill_text in enumerate(cases):
+        skill_dir = _make_skill(
+            tmp_path / str(number), skill_text=skill_text, index_text=VISIBLE_INDEX
+        )
+        assert check_navigation(skill_dir) == [
+            "SKILL.md: missing pointer to references/INDEX.md"
+        ]
+
+
+def test_helper_accepts_visible_pointer_variants(tmp_path: Path) -> None:
+    """Ordinary, backticked, escaped-bang and even-parity pointers stay visible."""
+    cases = (
+        "Reference navigation: [references/INDEX.md](references/INDEX.md).\n",
+        "Reference navigation: [`references/INDEX.md`](references/INDEX.md).\n",
+        "Reference navigation: \\![references/INDEX.md](references/INDEX.md).\n",
+        "Reference navigation: \\\\[references/INDEX.md](references/INDEX.md).\n",
+        "   [references/INDEX.md](references/INDEX.md)\n",
+    )
+    for number, skill_text in enumerate(cases):
+        skill_dir = _make_skill(
+            tmp_path / str(number), skill_text=skill_text, index_text=VISIBLE_INDEX
+        )
+        assert check_navigation(skill_dir) == []
+
+
+def test_helper_rejects_noncanonical_index_bullet_variants(
+    tmp_path: Path,
+) -> None:
+    """Only the canonical ``- [label](target)`` bullet counts as an entry."""
+    cases = (
+        "* [Alpha](alpha.md)\n- [Beta](beta.md)\n",
+        "+ [Alpha](alpha.md)\n- [Beta](beta.md)\n",
+        "1. [Alpha](alpha.md)\n- [Beta](beta.md)\n",
+        "-  [Alpha](alpha.md)\n- [Beta](beta.md)\n",
+        "-[Alpha](alpha.md)\n- [Beta](beta.md)\n",
+    )
+    for number, index in enumerate(cases):
+        skill_dir = _make_skill(tmp_path / str(number), index_text=index)
+        assert check_navigation(skill_dir) == [
+            "references/INDEX.md: missing reference: alpha.md"
+        ]
+
+
+def test_helper_keeps_pointer_after_comment_closes_on_indented_line(
+    tmp_path: Path,
+) -> None:
+    skill_text = (
+        "<!--\n"
+        "    hidden comment line -->\n"
+        "[references/INDEX.md](references/INDEX.md)\n"
+    )
+    skill_dir = _make_skill(tmp_path, skill_text=skill_text, index_text=VISIBLE_INDEX)
+    assert check_navigation(skill_dir) == []
+
+
+def test_helper_keeps_pointer_after_closed_comment_or_fence(
+    tmp_path: Path,
+) -> None:
+    cases = (
+        "<!-- hidden -->\n[`references/INDEX.md`](references/INDEX.md)\n",
+        (
+            "```\n[hidden](references/OTHER.md)\n```\n"
+            "[references/INDEX.md](references/INDEX.md)\n"
+        ),
+        (
+            "~~~markdown\nhidden\n   ~~~\n"
+            "[references/INDEX.md](references/INDEX.md)\n"
+        ),
+    )
+    for number, skill_text in enumerate(cases):
+        skill_dir = _make_skill(
+            tmp_path / str(number), skill_text=skill_text, index_text=VISIBLE_INDEX
+        )
+        assert check_navigation(skill_dir) == []
+
+
+def test_helper_indented_content_inside_fence_or_comment_keeps_state(
+    tmp_path: Path,
+) -> None:
+    visible_cases = (
+        # An indented comment opener inside a fence is code, not a comment.
+        (
+            "```\n"
+            "    <!--\n"
+            "```\n"
+            "[references/INDEX.md](references/INDEX.md)\n"
+        ),
+        # An indented fence opener inside a comment is text, not a fence.
+        (
+            "<!--\n"
+            "    ```\n"
+            "-->\n"
+            "[references/INDEX.md](references/INDEX.md)\n"
+        ),
+    )
+    for number, skill_text in enumerate(visible_cases):
+        skill_dir = _make_skill(
+            tmp_path / str(number), skill_text=skill_text, index_text=VISIBLE_INDEX
+        )
+        assert check_navigation(skill_dir) == []
+
+    hidden = (
+        "```\n"
+        "    ```\n"
+        "[references/INDEX.md](references/INDEX.md)\n"
+        "```\n"
+    )
+    skill_dir = _make_skill(
+        tmp_path / "hidden", skill_text=hidden, index_text=VISIBLE_INDEX
+    )
+    assert check_navigation(skill_dir) == [
+        "SKILL.md: missing pointer to references/INDEX.md"
+    ]
+
+
+def test_visible_lines_preserves_line_count() -> None:
+    text = (
+        "# heading\n"
+        "<!--\n"
+        "    hidden -->\n"
+        "```\n"
+        "    [references/INDEX.md](references/INDEX.md)\n"
+        "```\n"
+        "    [references/INDEX.md](references/INDEX.md)\n"
+        "[references/INDEX.md](references/INDEX.md)\n"
+    )
+    visible = _visible_lines(text)
+    assert len(visible) == len(text.splitlines()) == 8
+    assert visible[0] == "# heading"
+    assert visible[7] == "[references/INDEX.md](references/INDEX.md)"
