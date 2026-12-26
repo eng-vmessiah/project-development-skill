@@ -97,6 +97,24 @@ validation:
   require_verification: true
 ```
 
+### Explicit test file declaration (`STATE.json.test_files`)
+
+`pd validate --deep` and `pd verify` only check test-file **presence** — execution is never verified. When the optional `test_files` key is absent from `.spec/<feature>/STATE.json`, the legacy feature-local fallback applies: at least one immediate regular non-empty `.py` file in `.spec/<feature>/tests/`.
+
+To declare test files elsewhere in the repository, add an exact repository-relative list to `STATE.json`:
+
+```json
+{
+  "test_files": ["tests/test_real.py", "tests/unit/test_api.py"]
+}
+```
+
+- Paths are relative to the project root (the parent of `.spec/`), not to the feature directory or the global `directories.tests` config.
+- Each entry must be an existing, regular, non-empty `.py` file; every path component is checked without following symlinks.
+- Rejected: non-list or empty values, non-string entries, duplicates, more than 64 entries, absolute/drive/UNC paths, backslashes, `.` or `..` components, empty components, and glob patterns (`*`, `?`, `[...]`). File contents are never read or executed.
+- When the key is present it is authoritative and fails closed: malformed, empty, or invalid entries never fall back to the feature-local `tests/` directory. Unrelated root tests are never accepted implicitly — declare them.
+- Policy is unchanged: `pd validate --deep` always checks test-file presence; `pd verify` skips that check only when `validation.require_tests: false`.
+
 ## Hooks System
 
 Hooks allow running custom scripts before/after phase transitions:

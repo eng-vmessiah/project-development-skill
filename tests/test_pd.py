@@ -745,5 +745,437 @@ class TestMultipleFeatures:
         assert "alpha" in out and "beta" in out and "gamma" in out
 
 
+class TestPDDeclaredTestFiles:
+    """Q2: explicit STATE.json.test_files presence guard and legacy feature-local fallback."""
+
+    VALIDATE_CHECK = "Test files"
+    VERIFY_CHECK = "Test files exist"
+    PRESENCE_NOTE = "presence only; execution not verified"
+
+    @staticmethod
+    def _init(temp_dir, pd_cli, feature="test-feature"):
+        pd_cli.run(["init", feature])
+        return temp_dir / ".spec" / feature
+
+    @staticmethod
+    def _write(path, content="# test\n"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _declare(fd, value):
+        path = fd / "STATE.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["test_files"] = value
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def _add_legacy_test(self, fd, name="test_local.py", content="# legacy test\n"):
+        return self._write(fd / "tests" / name, content)
+
+    @staticmethod
+    def _report(pd_cli, capsys, command, feature="test-feature"):
+        capsys.readouterr()
+        if command == "validate":
+            pd_cli.run(["validate", "--deep", "-f", feature, "--json"])
+        else:
+            pd_cli.run(["verify", "-f", feature, "--json"])
+        data = extract_json(capsys.readouterr().out)
+        assert data is not None, f"no JSON output from {command}"
+        return data
+
+    @staticmethod
+    def _check(report, name):
+        return next(c for c in report["checks"] if c["name"] == name)
+
+    def _assert_presence(self, pd_cli, capsys, expected, feature="test-feature", markers=()):
+        vdata = self._report(pd_cli, capsys, "validate", feature)
+        vcheck = self._check(vdata, self.VALIDATE_CHECK)
+        assert vcheck["passed"] is expected, vcheck
+        assert self.PRESENCE_NOTE in vcheck["detail"], vcheck["detail"]
+        for marker in markers:
+            assert marker in vcheck["detail"], vcheck["detail"]
+        ydata = self._report(pd_cli, capsys, "verify", feature)
+        ycheck = self._check(ydata, self.VERIFY_CHECK)
+        assert ycheck["passed"] is expected, ycheck
+        assert self.PRESENCE_NOTE in ycheck["detail"], ycheck["detail"]
+        for marker in markers:
+            assert marker in ycheck["detail"], ycheck["detail"]
+        return vdata, ydata
+
+    def test_declared_root_test_passes_both_with_presence_only_detail(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        # Presence only: the declared file does not need to be valid or executable Python.
+        self._write(temp_dir / "tests" / "test_real.py", "this is not valid python (\n")
+        self._declare(fd, ["tests/test_real.py"])
+        vdata, ydata = self._assert_presence(pd_cli, capsys, True, markers=("declared",))
+        assert set(vdata) == {"checks", "score", "all_passed"}
+        assert set(ydata) == {"checks", "all_passed", "failed_count"}
+        vcheck = self._check(vdata, self.VALIDATE_CHECK)
+        assert set(vcheck) == {"name", "passed", "detail"}
+        ycheck = self._check(ydata, self.VERIFY_CHECK)
+        assert ycheck["name"] == "Test files exist"
+        assert "detail" in ycheck
+
+    def test_declared_multiple_nested_repository_relative_paths_pass(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._write(temp_dir / "tests" / "unit" / "test_api.py")
+        self._declare(fd, ["tests/test_real.py", "tests/unit/test_api.py"])
+        self._assert_presence(pd_cli, capsys, True, markers=("2 declared",))
+
+    def test_declared_feature_local_path_is_repo_relative(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._write(fd / "tests" / "test_local.py")
+        self._declare(fd, [".spec/test-feature/tests/test_local.py"])
+        self._assert_presence(pd_cli, capsys, True, markers=("1 declared",))
+
+    def test_legacy_feature_local_nonempty_py_passes_both(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._assert_presence(pd_cli, capsys, True, markers=("1 non-empty test file(s)",))
+
+    def test_legacy_ignores_empty_sibling_when_regular_test_exists(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd, name="test_ok.py")
+        self._write(fd / "tests" / "__init__.py", "")
+        self._assert_presence(pd_cli, capsys, True, markers=("1 non-empty test file(s)",))
+
+    def test_legacy_preserves_immediate_directory_semantics(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._write(fd / "tests" / "sub" / "test_nested.py")
+        self._assert_presence(pd_cli, capsys, False, markers=("no regular non-empty .py",))
+
+    def test_declared_empty_list_fails_closed_even_with_feature_local_tests(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._declare(fd, [])
+        self._assert_presence(pd_cli, capsys, False, markers=("STATE.json.test_files", "empty"))
+
+    def test_declared_null_fails_closed_even_with_feature_local_tests(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._declare(fd, None)
+        self._assert_presence(pd_cli, capsys, False, markers=("STATE.json.test_files", "NoneType"))
+
+    @pytest.mark.parametrize("invalid_value", [
+        "tests/test_real.py",
+        {"path": "tests/test_real.py"},
+        3,
+        True,
+    ])
+    def test_declared_invalid_list_type_fails_closed(self, temp_dir, pd_cli, capsys, invalid_value):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, invalid_value)
+        self._assert_presence(pd_cli, capsys, False, markers=("STATE.json.test_files", "list"))
+
+    @pytest.mark.parametrize("entries", [
+        [""],
+        ["tests/test_real.py", 7],
+        [None],
+        [["tests/test_real.py"]],
+    ])
+    def test_declared_invalid_list_entry_fails_closed(self, temp_dir, pd_cli, capsys, entries):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, entries)
+        self._assert_presence(pd_cli, capsys, False, markers=("STATE.json.test_files[",))
+
+    @pytest.mark.parametrize("bad_path, marker", [
+        ("/tests/test_real.py", "absolute"),
+        ("C:/tests/test_real.py", "drive"),
+        ("D:test_real.py", "drive"),
+        ("\\\\server\\share\\test_real.py", "backslash"),
+        ("tests\\test_real.py", "backslash"),
+        ("tests/../tests/test_real.py", "traversal"),
+        ("./tests/test_real.py", "traversal"),
+        ("tests/./test_real.py", "traversal"),
+        ("../outside.py", "traversal"),
+        ("tests//test_real.py", "empty path component"),
+        ("tests/test_real.py/", "empty path component"),
+        ("tests/test_*.py", "glob"),
+        ("tests/test_?.py", "glob"),
+        ("tests/[t]est_real.py", "glob"),
+        ("tests/test_real.txt", ".py"),
+        ("tests/test\nreal.py", "control character"),
+    ])
+    def test_declared_unsafe_and_malformed_paths_fail_closed(
+        self, temp_dir, pd_cli, capsys, bad_path, marker
+    ):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, [bad_path])
+        self._assert_presence(pd_cli, capsys, False, markers=("STATE.json.test_files[0]", marker))
+
+    def test_declared_absolute_existing_path_rejected(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        absolute = self._write(temp_dir / "tests" / "test_real.py").resolve()
+        self._declare(fd, [str(absolute)])
+        self._assert_presence(pd_cli, capsys, False, markers=("absolute",))
+
+    def test_declared_glob_does_not_expand_matching_file(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, ["tests/test_*.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("glob pattern",))
+
+    def test_declared_nonexistent_path_rejected(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._write(temp_dir / "tests" / "test_other.py")
+        self._declare(fd, ["tests/missing.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("does not exist", "tests/missing.py"))
+
+    @pytest.mark.parametrize("kind", ["directory", "fifo"])
+    def test_declared_nonregular_file_rejected(self, temp_dir, pd_cli, capsys, kind):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        tests = temp_dir / "tests"
+        tests.mkdir()
+        if kind == "directory":
+            (tests / "test_entry.py").mkdir()
+        else:
+            if not hasattr(os, "mkfifo"):
+                pytest.skip("mkfifo is unavailable on this platform")
+            os.mkfifo(tests / "test_entry.py")
+        self._declare(fd, ["tests/test_entry.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("not a regular file",))
+
+    def test_declared_zero_size_file_fails_closed(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._write(temp_dir / "tests" / "test_empty.py", "")
+        self._declare(fd, ["tests/test_empty.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("file is empty",))
+
+    def test_declared_duplicate_entries_fail_closed(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, ["tests/test_real.py", "tests/test_real.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("duplicate",))
+
+    def test_declared_symlink_file_fails_closed(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        target = self._write(temp_dir / "tests" / "test_real.py")
+        link = temp_dir / "tests" / "test_link.py"
+        try:
+            os.symlink(target, link)
+        except OSError:
+            pytest.skip("symlinks are unavailable on this platform")
+        self._declare(fd, ["tests/test_link.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("symlink file",))
+
+    def test_declared_symlink_parent_component_fails_closed(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        real_tests = temp_dir / "real_tests"
+        self._write(real_tests / "test_real.py")
+        try:
+            os.symlink(real_tests, temp_dir / "tests", target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are unavailable on this platform")
+        self._declare(fd, ["tests/test_real.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("symlink parent component",))
+
+    def test_declared_symlink_intermediate_component_fails_closed(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        real_dir = temp_dir / "tests" / "real_dir"
+        self._write(real_dir / "test_real.py")
+        try:
+            os.symlink(real_dir, temp_dir / "tests" / "linked_dir", target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are unavailable on this platform")
+        self._declare(fd, ["tests/linked_dir/test_real.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("symlink parent component",))
+
+    def test_declared_list_size_is_bounded(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        names = []
+        for index in range(64):
+            name = f"test_case_{index:02d}.py"
+            self._write(temp_dir / "tests" / name)
+            names.append(f"tests/{name}")
+        self._declare(fd, names)
+        self._assert_presence(pd_cli, capsys, True, markers=("64 declared",))
+        self._write(temp_dir / "tests" / "test_case_64.py")
+        self._declare(fd, names + ["tests/test_case_64.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("limit 64", "65 entries"))
+
+    def test_declared_valid_takes_precedence_over_invalid_legacy_files(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._write(fd / "tests" / "test_empty.py", "")
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, ["tests/test_real.py"])
+        self._assert_presence(pd_cli, capsys, True, markers=("declared",))
+
+    def test_legacy_empty_tests_directory_fails_both(self, temp_dir, pd_cli, capsys):
+        self._init(temp_dir, pd_cli)
+        self._assert_presence(pd_cli, capsys, False, markers=("no regular non-empty .py",))
+
+    def test_legacy_zero_size_py_fails_both(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._write(fd / "tests" / "test_empty.py", "")
+        self._assert_presence(pd_cli, capsys, False, markers=("no regular non-empty .py",))
+
+    def test_legacy_directory_named_py_fails_both(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        (fd / "tests" / "test_dir.py").mkdir()
+        self._assert_presence(pd_cli, capsys, False, markers=("no regular non-empty .py",))
+
+    def test_legacy_symlink_tests_directory_fails_closed(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        (fd / "tests").rmdir()
+        real_tests = temp_dir / "legacy_real_tests"
+        self._write(real_tests / "test_real.py")
+        try:
+            os.symlink(real_tests, fd / "tests", target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are unavailable on this platform")
+        self._assert_presence(pd_cli, capsys, False, markers=("symlink component",))
+
+    def test_legacy_symlink_file_only_fails_closed(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        target = self._write(temp_dir / "outside_target.py")
+        try:
+            os.symlink(target, fd / "tests" / "test_link.py")
+        except OSError:
+            pytest.skip("symlinks are unavailable on this platform")
+        self._assert_presence(pd_cli, capsys, False, markers=("symlink test entry",))
+
+    def test_unrelated_root_tests_without_declaration_fail_with_clear_diagnostic(
+        self, temp_dir, pd_cli, capsys
+    ):
+        self._init(temp_dir, pd_cli)
+        self._write(temp_dir / "tests" / "test_unrelated.py")
+        self._assert_presence(
+            pd_cli, capsys, False, markers=("STATE.json.test_files", "root tests/")
+        )
+
+    def test_state_md_prose_is_not_parsed_as_declaration(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._write(fd / "STATE.md", (fd / "STATE.md").read_text(encoding="utf-8")
+                    + "\n## test_files\ntests/test_real.py\n")
+        self._assert_presence(
+            pd_cli, capsys, False, markers=("STATE.json.test_files", "root tests/")
+        )
+
+    def test_declared_paths_ignore_global_directories_tests_config(self, temp_dir, pd_cli, capsys):
+        (temp_dir / "pd.yaml").write_text("directories:\n  tests: custom_tests\n", encoding="utf-8")
+        fd = self._init(temp_dir, pd_cli)
+        self._write(temp_dir / "custom_tests" / "test_x.py")
+        self._declare(fd, ["tests/test_x.py"])
+        self._assert_presence(pd_cli, capsys, False, markers=("does not exist",))
+        self._declare(fd, ["custom_tests/test_x.py"])
+        self._assert_presence(pd_cli, capsys, True, markers=("1 declared",))
+
+    def test_require_tests_false_skips_verify_only_not_validate_deep(
+        self, temp_dir, pd_cli, capsys
+    ):
+        (temp_dir / "pd.yaml").write_text("validation:\n  require_tests: false\n", encoding="utf-8")
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._declare(fd, [])
+        vdata = self._report(pd_cli, capsys, "validate")
+        vcheck = self._check(vdata, self.VALIDATE_CHECK)
+        assert vcheck["passed"] is False
+        assert self.PRESENCE_NOTE in vcheck["detail"]
+        ydata = self._report(pd_cli, capsys, "verify")
+        names = [c["name"] for c in ydata["checks"]]
+        assert self.VERIFY_CHECK not in names
+        assert "All requirements addressed" in names
+        assert "VERIFICATION.md created" in names
+
+    def test_require_tests_false_validate_deep_still_fails_without_tests(
+        self, temp_dir, pd_cli, capsys
+    ):
+        (temp_dir / "pd.yaml").write_text("validation:\n  require_tests: false\n", encoding="utf-8")
+        self._init(temp_dir, pd_cli)
+        self._write(temp_dir / "tests" / "test_unrelated.py")
+        vdata = self._report(pd_cli, capsys, "validate")
+        vcheck = self._check(vdata, self.VALIDATE_CHECK)
+        assert vcheck["passed"] is False
+        ydata = self._report(pd_cli, capsys, "verify")
+        assert self.VERIFY_CHECK not in [c["name"] for c in ydata["checks"]]
+
+    def test_no_other_spec_auto_green(self, temp_dir, pd_cli, capsys):
+        fd_a = self._init(temp_dir, pd_cli, "feat-a")
+        self._init(temp_dir, pd_cli, "feat-b")
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd_a, ["tests/test_real.py"])
+        self._assert_presence(pd_cli, capsys, True, feature="feat-a")
+        self._assert_presence(pd_cli, capsys, False, feature="feat-b",
+                              markers=("STATE.json.test_files",))
+
+    def test_declared_filesystem_error_fails_closed(self, temp_dir, pd_cli, capsys, monkeypatch):
+        fd = self._init(temp_dir, pd_cli)
+        self._add_legacy_test(fd)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, ["tests/test_real.py"])
+        original = __import__("pd")._lstat_path
+
+        def raise_on_target(path):
+            if str(path).endswith("tests/test_real.py"):
+                raise PermissionError("simulated permission failure")
+            return original(path)
+
+        monkeypatch.setattr("pd._lstat_path", raise_on_target)
+        self._assert_presence(pd_cli, capsys, False, markers=("filesystem error",))
+
+    def test_validate_and_verify_do_not_write_state(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, ["tests/test_real.py"])
+
+        def snapshot():
+            entries = {}
+            for path in sorted(temp_dir.rglob("*")):
+                rel = str(path.relative_to(temp_dir))
+                if path.is_symlink():
+                    entries[rel] = ("link", os.readlink(path))
+                elif path.is_dir():
+                    entries[rel] = ("dir",)
+                else:
+                    entries[rel] = ("file", path.read_bytes(), path.stat().st_mtime_ns)
+            return entries
+
+        before = snapshot()
+        self._report(pd_cli, capsys, "validate")
+        self._report(pd_cli, capsys, "verify")
+        assert snapshot() == before
+
+    def test_declared_test_files_persist_across_state_save_load(self, temp_dir, pd_cli, capsys):
+        fd = self._init(temp_dir, pd_cli)
+        self._write(temp_dir / "tests" / "test_real.py")
+        self._declare(fd, ["tests/test_real.py"])
+        loaded = PDState(fd)
+        assert loaded.state["test_files"] == ["tests/test_real.py"]
+        loaded.add_task("task after declaration")
+        reloaded = PDState(fd)
+        assert reloaded.state["test_files"] == ["tests/test_real.py"]
+        assert "task after declaration" in reloaded.state["tasks"]
+        raw = json.loads((fd / "STATE.json").read_text(encoding="utf-8"))
+        assert raw["test_files"] == ["tests/test_real.py"]
+        self._assert_presence(pd_cli, capsys, True, markers=("declared",))
+
+    def test_default_state_does_not_add_test_files_key(self, temp_dir, pd_cli):
+        fd = self._init(temp_dir, pd_cli)
+        raw = json.loads((fd / "STATE.json").read_text(encoding="utf-8"))
+        assert "test_files" not in raw
+        state = PDState(fd)
+        state.add_task("task without declaration")
+        raw_after = json.loads((fd / "STATE.json").read_text(encoding="utf-8"))
+        assert "test_files" not in raw_after
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
