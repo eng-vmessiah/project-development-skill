@@ -68,7 +68,7 @@ Every plan MUST start with:
 ```markdown
 # [Feature Name] Implementation Plan
 
-> **For Hermes:** Use subagent-driven-development skill to implement this plan task-by-task.
+> **For Hermes:** Load subagent-driven-development and implement the planned dependency waves; parallelize only explicitly independent ownership groups.
 
 **Goal:** [One sentence describing what this builds]
 
@@ -78,6 +78,35 @@ Every plan MUST start with:
 
 ---
 ```
+
+### Execution topology and parallelism (Required)
+
+Every implementation plan must evaluate dependency-safe parallelism before dispatch.
+Keep a single mission/card owner; the worker coordinates its own subtasks using
+`subagent-driven-development` when native delegation is available and authorized.
+Independent subtasks may run together; do not create extra cards solely to fan out
+inside one mission. Choose a small, resource-aware concurrency limit rather than
+using the maximum permitted by the runtime. If delegation is unavailable, proceed
+serially and record the limitation instead of inventing execution.
+
+Include a compact section in the plan:
+
+| Wave / task IDs | Depends on | Exclusive write paths / read-only scope | Owner / execution mode | Focused validation |
+| --- | --- | --- | --- | --- |
+| W1 / T-010, T-020 | baseline | exact, disjoint files per task | separate subagents if safe | commands per task |
+| W2 / T-030 | W1 accepted | shared integration files | parent worker, serial | integration checks |
+
+A single-task plan may state `serial — <reason>`. A parallel wave must name the
+actual task IDs, dependencies, explicit per-child write allowlists (read-only
+review has no writes), resource conflicts, and join criteria. Shared files,
+schema changes, migrations, global configuration, Git index and final integration
+are serialization points. Children never widen scope, independently approve work,
+or modify shared state; the parent consolidates focused evidence, resolves
+conflicts, runs integration/regression checks, and reports the actual delegation
+and any serial fallback. Independent acceptance remains with the designated
+reviewer. Use only available, authorized tools; this section grants no new
+permissions or model quota. See the existing safe parallel fan-out rules in
+`subagent-driven-development` for the execution details.
 
 ### Task Structure
 
@@ -187,7 +216,8 @@ For each task:
 ### Step 6: Review the Plan
 
 Check:
-- [ ] Tasks are sequential and logical
+- [ ] Dependencies and execution waves are logical; independent tasks are considered for parallelism, or serial execution is justified
+- [ ] Each parallel child has disjoint ownership, focused validation, and a parent join gate
 - [ ] Each task is bite-sized (2-5 min)
 - [ ] File paths are exact
 - [ ] Code examples are complete (copy-pasteable)
